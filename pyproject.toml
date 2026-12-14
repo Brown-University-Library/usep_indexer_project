@@ -7,7 +7,7 @@ requires-python = ">=3.12.16,<3.13"  # Addresses Critical CVE-2026-115557. <http
 dependencies = [
     "Django~=5.2.0",
     "httpx~=0.28.0",
-    "lxml~=6.0.0",
+    "lxml~=6.2.0",
     "python-dotenv~=1.2.0",
 ]
 
