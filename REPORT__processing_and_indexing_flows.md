@@ -1,441 +1,470 @@
-# USEP processing and indexing flows
+# How USEP updates inscription pages and search results
 
-This report describes the current implementation. In these diagrams, the queue is the set of safely saved job files, Solr is the search index, and public files are the copied XML and resources under `webserved_data`. The `/force/` endpoint follows the same incremental queue path as a GitHub push. XML-validation commands and health or information endpoints are not shown because they do not publish or index data.
+Suppose a researcher adds a transcription to an inscription's XML file and pushes the change to GitHub. How does USEP display the transcription on the inscription page and make its words searchable?
 
 ## Table of contents
 
-- [Shared publishing outcome](#shared-publishing-outcome)
-- [Typical GitHub push for existing updated inscriptions](#typical-github-push-for-existing-updated-inscriptions)
-- [Full reindex](#full-reindex)
-- [Individual inscription refresh](#individual-inscription-refresh)
-- [Resource-file changes](#resource-file-changes)
-- [Removed, moved, or reclassified inscription](#removed-moved-or-reclassified-inscription)
-- [Queue recovery and failures](#queue-recovery-and-failures)
-- [Manual orphan cleanup](#manual-orphan-cleanup)
-- [Implementation landmarks](#implementation-landmarks)
+- [Where the website gets its data](#where-the-website-gets-its-data)
+- [What happens after a GitHub push?](#what-happens-after-a-github-push)
+- [How does a full rebuild work?](#how-does-a-full-rebuild-work)
+- [How do I refresh one inscription?](#how-do-i-refresh-one-inscription)
+- [Which changes to shared files require a full rebuild?](#which-changes-to-shared-files-require-a-full-rebuild)
+- [What if an inscription moves, gets a new name or disappears?](#what-if-an-inscription-moves-gets-a-new-name-or-disappears)
+- [What happens if processing stops or fails?](#what-happens-if-processing-stops-or-fails)
+- [Who gets email after a failure?](#who-gets-email-after-a-failure)
+- [How do I review Solr records with no matching XML?](#how-do-i-review-solr-records-with-no-matching-xml)
+- [Where to find the code](#where-to-find-the-code)
 
-## Shared publishing outcome
+## Where the website gets its data
 
-```text
-usep-data inscription XML and resources
-                |
-                v
-Copy resources, merge inscriptions, and normalize known links
-                |
-                v
-webserved_data/inscriptions and resources
-                |
-                +--> browser XML/XSL rendering
-                |                |
-                |                v
-                |       inscription detail pages
-                |
-                +--> local indexing transformations
-                                 |
-                                 v
-                      complete search documents
-                                 |
-                                 v
-                         Solr search index
-                                 |
-                                 v
-               search, collection, and publication pages
-```
+**Overview**
 
-**Narrative.** The main publishing workflows maintain two distinct outputs. The copied XML and display files let a browser assemble an inscription's detail page. Separately, the service turns the same prepared material into complete Solr records for search and listing pages. Updating one output does not automatically update the other, which is why the workflows below show file publication and search indexing as separate stages.
+Both the inscription page and the search record start with the same XML file. The processor copies the inscription files from `usep-data` to the website, along with the bibliography and the XSL stylesheets in `resources/`.
 
-## Typical GitHub push for existing updated inscriptions
+When a reader opens the inscription page, their browser uses a display stylesheet to show the transcription alongside the other details in the XML file.
+
+The indexer uses a different set of stylesheets to turn that same XML into a search record. It sends the record to Solr, the search engine behind USEP. A reader can then find the inscription by searching for a word in the transcription. Solr also supplies the lists of inscriptions for each collection and publication.
 
 ```text
-Researcher pushes updates to existing inscription XML on GitHub
-                |
-                v
-GitHub sends a push message to the authenticated POST /
-                |
-                v
-Listener collects added, modified, and removed paths
-from every commit in the push
-                |
-                v
-Listener safely writes one incremental job file to pending/
-                |
-                v
-HTTP "received" returns to GitHub
-(no pull, file copy, or Solr work has happened yet)
-                |
-                |  later: scheduled process_spool run
-                v
-Check whether another data update is already running
-                |
-                +--> yes --> leave queued work for a later run
-                |
-                v
-Reserve exclusive access and continue
-                |
-                v
-Recover interrupted work, claim a limited-size queue batch,
-check it, and combine repeated path changes
-                |
-                v
-Pull the latest usep-data repository
-                |
-                v
-Copy resources and merge the inscription folders
-  bib_only --> metadata_only --> transcribed
-  later folders win when filenames match
-                |
-                v
-Publish webserved_data and rewrite known resource links
-                |
-                +--> copied XML and resources
-                |              |
-                |              v
-                |     browser-rendered detail pages
-                |
-                v
-For this typical case, each affected public XML file still exists
-                |
-                v
-Build and check all affected search documents locally
-                |
-                v
-Send one complete Solr update for each affected existing inscription
-                |
-                v
-Move successfully handled job files to completed/
+Inscription XML and resources in usep-data
+            |
+            v
+Copy the resources and gather the inscription files in one folder
+            |
+            v
+Update the links to the copied publication statement,
+taxonomies and bibliography in the website XML
+            |
+            v
+Website files under webserved_data/
+    inscriptions/ holds the XML and resources/ holds the shared files
+            |
+            +--> The browser applies the display stylesheets
+            |            |
+            |            +--> Inscription XML --> Inscription page
+            |            |
+            |            +--> titles.xml ------> Bibliography
+            |
+            +--> The indexer builds and checks one record per inscription
+                         |
+                         v
+                 Send the records to Solr
+                         |
+                         +--> Search results
+                         +--> Inscriptions in a collection
+                         +--> Inscriptions listed for a publication
 ```
 
-**Narrative.** A successful webhook response confirms that the request was safely saved, not that publication is complete. The listener quickly records paths; a scheduled process later pulls the authoritative repository and republishes the public data tree. Repeated notices are combined before work begins. For each affected inscription whose public XML still exists, the service checks a complete Solr record locally, then sends one update. The copied files feed the detail page, while Solr feeds search and listing pages. Removals and resource changes take the separate paths below.
+## What happens after a GitHub push?
 
-## Full reindex
+**Overview**
+
+When the researcher pushes the updated XML file, GitHub tells the USEP [listener](README.md#endpoints) which files changed. The listener saves that list as a request in the queue and replies `received` to GitHub.
+
+The [`process_spool` command](README.md#process-waiting-requests) runs on a schedule. It takes a lock so that only one process can update the website files at a time. The processor then combines a batch of waiting requests, pulls the latest files from `usep-data` and refreshes the website's copies of all the inscriptions.
+
+In this example, just one inscription changed. The indexer builds and checks a new search record for that inscription, then sends it to Solr. The processor marks the request as complete.
 
 ```text
-Authorized operator requests GET /reindex_all/
-                |
-                v
-Save one full_reindex job file to pending/
-                |
-                v
-Return "pull and reindex initiated"
-(the work is queued, not finished)
-                |
-                |  later: scheduled process_spool run
-                v
-Check whether another data update is already running
-                |
-                +--> yes --> leave the job queued for a later run
-                |
-                v
-Reserve exclusive access and continue
-                |
-                v
-Claim a queue batch
-                |
-                v
-Any valid full_reindex job makes the whole claimed batch use this flow
-                |
-                v
-Pull the latest usep-data repository
-                |
-                v
-Copy resources, merge inscriptions, publish webserved_data,
-and rewrite known resource links
-                |
-                v
-Load current indexing rules, titles.xml, and one reusable Solr client
-(no Solr request has happened yet)
-                |
-                v
-Build and check every complete search document locally
-                |
-                +--> any local build fails
-                |          |
-                |          v
-                |    warn, record the inscription failure,
-                |    and continue with the other documents
-                |
-                v
-Read all current Solr IDs once
-                |
-                v
-Post valid rebuilt documents in configured-size groups;
-on HTTP 400, try those documents separately
-                |
-                v
-If any inscription failed, skip stale-ID deletion and report
-the accumulated failures through the queue-failure flow
-                |
-                v
-Otherwise delete IDs with no matching public XML in configured-size groups
-                |
-                v
-Move successfully handled job files to completed/
-
-A normally reported Git, copy, build, Solr-read, posting,
-or deletion failure follows the queue-failure flow.
-Because public files are copied first and Solr is updated
-in batches, a failure can occur after some changes are
-already live. The retry starts from the beginning and
-safely writes the current data again.
+A researcher pushes the XML file with the new transcription to GitHub
+            |
+            v
+GitHub sends the notification to POST /
+            |
+            v
+The listener checks the credentials and lists the paths added,
+changed or removed across all commits in the push
+            |
+            v
+Save one request in pending/
+            |
+            +--> Can't save it --> Return HTTP 503 to GitHub
+            |
+            v
+Reply "received" to GitHub
+            |
+            |    Later, process_spool starts
+            v
+Is another update using the processor lock?
+            |
+            +-- Yes --> Leave the requests for a later run
+            |
+            +-- No
+                 |
+                 v
+Take the lock to prevent overlapping updates
+Read one batch of requests
+                 |
+                 v
+Check the request files and combine the valid requests,
+keeping the latest change for each path
+                 |
+                 v
+Pull the latest usep-data, copy the files and update the links
+                 |
+                 +--> The browser can now display the transcription
+                 |
+                 v
+Build and check a record for each changed inscription
+                 |
+                 v
+Send each valid record to Solr in a separate request
+                 |
+                 v
+Did the whole batch succeed?
+                 |
+                 +-- Yes --> Move the valid requests to completed/
+                 |
+                 +-- No ---> Record the failure and check for retries
 ```
 
-**Narrative.** `/reindex_all/` saves a job; the web request does not rebuild. The processor publishes the source files, then attempts to prepare every search record before contacting Solr. It warns about individual failures and posts valid records. A rejected document batch is attempted one document at a time when Solr returns HTTP 400. Failed inscriptions retain their previous Solr records, but public XML has already been copied. Any inscription failure prevents stale-ID deletion and causes the job to fail after valid work finishes, retaining the normal retries and summary email. A clean run also removes IDs with no matching XML. Any valid full-reindex job selects this path for its claimed group.
+## How does a full rebuild work?
 
-## Individual inscription refresh
+**Overview**
+
+Suppose an administrator wants to update the search records for every inscription. Opening `/reindex_all/` puts a request in the queue. When the processor picks it up, it refreshes the website files and starts one rebuild covering all the changes in that batch.
+
+The indexer builds and checks a record for each inscription, then asks Solr which IDs it already has. It sends the new records to Solr in groups of up to 100 by default. As Solr updates the existing index, readers can start finding the new information.
+
+Once every inscription has been indexed successfully, the indexer removes Solr records that no longer have a matching XML file. The processor then marks the requests in the batch as complete.
 
 ```text
-Operator runs refresh_inscription INSCRIPTION_ID
-                |
-                v
-Check whether another data update is already running
-                |
-                +--> yes --> stop; no work starts
-                |
-                v
-Reserve exclusive access and continue
-                |
-                v
-Check that the value is an ID only,
-not a path or an .xml filename
-                |
-                v
-Pull the latest usep-data repository
-                |
-                v
-Copy all resources, merge all inscription folders,
-publish webserved_data, and rewrite known resource links
-                |
-                +--> copied XML and resources --> browser detail pages
-                |
-                v
-Does INSCRIPTION_ID.xml exist in the new public copy?
-                |
-                +--> no --> report an error; do not post to Solr
-                |
-                v
-Build one complete search document
-  base transformation
-  + publication relationships
-  + searchable transcription
-                |
-                +--> build or check fails
-                |          |
-                |          v
-                |    report an error; old Solr record remains
-                |
-                v
-Post one complete document to Solr
-                |
-                v
-Report success directly to the operator
-(no queue job was created)
+An administrator requests a rebuild with GET /reindex_all/
+            |
+            v
+Save a full_reindex request in pending/
+            |
+            +--> Can't save it --> Return HTTP 503
+            |
+            v
+Reply "pull and reindex initiated"
+            |
+            |    Later, process_spool starts
+            v
+Try to take the processor lock
+            |
+            +--> Busy --> Leave the request for a later run
+            |
+            v
+When the batch includes a valid full_reindex request,
+rebuild the index once for the whole batch
+            |
+            v
+Pull usep-data, copy the files and update the links
+            |
+            v
+Load both indexing stylesheets and titles.xml
+            |
+            v
+Try to build and check every inscription record locally
+Keep a list of any that fail and continue with the others
+            |
+            v
+Ask Solr for existing IDs in one request (up to 100,000 IDs)
+            |
+            v
+Send valid records to Solr in groups
+If Solr rejects a group with HTTP 400, try its records one at a time
+            |
+            v
+Did any inscription fail to build or did Solr reject one?
+            |
+            +-- Yes --> Skip deletions and report the failed batch
+            |
+            +-- No
+                 |
+                 v
+Delete Solr IDs with no matching XML in the website copy
+                 |
+                 v
+Once the deletions succeed, move the valid requests to completed/
 ```
 
-**Narrative.** Unlike webhook and full-reindex requests, this command starts immediately and never enters the queue. It first checks for another active data update; if none is running, it reserves exclusive access, pulls current data, and republishes the complete XML and resource set. It rebuilds only the requested Solr record. If the ID is absent or the record cannot be prepared, no Solr update is sent; the public copies may already be newer. The command reports the error directly and has no automatic retry.
+## How do I refresh one inscription?
 
-## Resource-file changes
+**Overview**
+
+To update one inscription's search record right away, run `uv run ./manage.py refresh_inscription INSCRIPTION_ID` from the directory containing `manage.py`. Use just the inscription ID, without a path or `.xml` extension.
+
+The command pulls the latest data and refreshes **all the website files**. It then finds the XML file for the ID you supplied, builds and checks **one search record**, and sends it to Solr. You see the result in your terminal. The command leaves the queue alone.
 
 ```text
-Resource-only GitHub push changes a file under resources/
-                |
-                v
-Follow the normal webhook queue and scheduled-processing path
-                |
-                v
-Pull and copy the newest complete resource tree
-                |
-                v
-The changed resource is now published in webserved_data
-                |
-                v
-Can it affect how search documents are built?
-                |
-                +--> yes, or a changed XSL/XSLT file
-                |    cannot be classified safely
-                |          |
-                |          |  examples:
-                |          |  titles.xml
-                |          |  an indexing transformation
-                |          |  one of its imported or included files
-                |          v
-                |    rebuild every Solr document from the
-                |    already prepared files; do not pull or copy again
-                |
-                +--> no, proven display-only resource
-                           |
-                           v
-                     finish without changing Solr
+Run refresh_inscription with one ID
+            |
+            v
+Try to take the processor lock
+            |
+            +--> Busy --> Stop before pulling or copying anything
+            |
+            v
+Check the ID
+            |
+            +--> Invalid --> Report the error and stop
+            |
+            v
+Pull usep-data, copy all the files and update the links
+            |
+            v
+Look for INSCRIPTION_ID.xml in the copied inscriptions folder
+            |
+            +--> Missing --> Report the error and leave Solr unchanged
+            |
+            v
+Build one record with the publication IDs and searchable transcription
+Check the ID, dates and transcription status
+            |
+            +--> Any of these steps fails --> Leave Solr unchanged
+            |
+            v
+Send the complete record to Solr in one request
+            |
+            +--> Request fails --> Report the error and stop
+            |
+            v
+Report success in the terminal
 ```
 
-**Narrative.** Resource changes matter even when no inscription XML changes. The newest resource tree is always copied first, so browser-facing improvements are published either way. If the changed file can alter bibliography, transcription, or other search fields, every Solr record is rebuilt from that prepared copy. If the service cannot confidently classify a changed XSL/XSLT file, it chooses the safe full rebuild. A resource proven to affect display only causes no Solr work. The rebuild reuses the existing pull and copy.
+## Which changes to shared files require a full rebuild?
 
-## Removed, moved, or reclassified inscription
+**Overview**
+
+Many inscriptions can cite the same publication. When a researcher edits the bibliography in `resources/titles.xml`, the processor copies the revised bibliography to the website and starts a [full rebuild](#how-does-a-full-rebuild-work). The indexer uses the new bibliography to work out which publications belong in each inscription's search record.
+
+The processor also checks the two indexing stylesheets and follows their references to other local files. A change to any of these files triggers a full rebuild.
+
+For example, if a stylesheet changes how the indexer prepares transcriptions for search, the indexer applies the new instructions to every inscription. If the only change is to a stylesheet used for display, the browser can show the new layout as soon as the processor copies the file. Solr needs no update.
 
 ```text
-Queued GitHub push reports a removed or moved inscription path
-                |
-                v
-Pull, merge, and publish the latest source files
-                |
-                v
-Reduce changed inscription paths to their shared filename
-                |
-                v
-Classify each filename from the final merged public folder
-                |
-                +--> file still exists
-                |          |
-                |          v
-                |    add its current surviving XML to the rebuild list
-                |
-                +--> file no longer exists
-                           |
-                           v
-                     add its ID to the deletion list
-                |
-                v
-Prepare and check the complete Solr record
-for each inscription whose public XML still exists
-                |
-                v
-Post those complete Solr records one at a time
-                |
-                v
-Delete absent IDs in configured-size groups
-
-A move between source folders with the same filename
-uses one surviving-file update.
-
-A filename change follows both branches:
-  old filename --> delete its old ID
-  new filename --> build and post its new ID
+GitHub reports a change under resources/
+            |
+            v
+The listener queues the request
+            |
+            v
+The processor pulls usep-data and refreshes the website files
+            |
+            v
+Did resources/titles.xml change?
+            |
+            +-- Yes --> Rebuild the whole index
+            |
+            +-- No
+                 |
+                 v
+Start with the two indexing stylesheets and follow the local
+files they import or include, even through several levels
+                 |
+                 +--> Can't finish checking the references
+                 |            |
+                 |            v
+                 |    Did any .xsl or .xslt file change?
+                 |            |
+                 |            +-- Yes --> Rebuild the whole index
+                 |            +-- No ---> Finish without contacting Solr
+                 |
+                 v
+Did either stylesheet or any of those imported or included files change?
+                 |
+                 +-- Yes --> Rebuild the whole index
+                 +-- No ---> Finish without contacting Solr
 ```
 
-**Narrative.** The processor does not delete a Solr record merely because GitHub reports one removed path. It first rebuilds the merged public folder, where `transcribed` takes priority over `metadata_only`, which takes priority over `bib_only` for the same filename. If another version still supplies that filename, the service prepares and checks the complete Solr record for the inscription whose public XML still exists, then sends it to Solr. Only when no public XML remains is the ID deleted. A filename change deletes the old ID and creates or replaces the new record.
+## What if an inscription moves, gets a new name or disappears?
 
-## Queue recovery and failures
+**Overview**
+
+The indexer uses the filename to identify an inscription. Suppose a researcher finishes transcribing inscription `A` and moves `A.xml` from `metadata_only/` to `transcribed/`. GitHub reports a removal and an addition. The indexer finds `A.xml` in the refreshed website files and updates the existing record for `A` with the transcription.
+
+Renaming the file to `B.xml` gives the indexer two IDs to check. It sends the record for `B` to Solr and removes `A` if no copy of `A.xml` remains in any of the three folders.
+
+The same rule applies when a researcher deletes a file. If a copy remains in another folder, the indexer uses that copy to update the record. Once the last copy is gone, the indexer removes the record from Solr.
 
 ```text
-Scheduled processor starts
-                |
-                v
-Check whether another data update is already running
-                |
-                +--> yes --> leave queued work untouched
-                |
-                v
-Reserve exclusive access and continue
-                |
-                v
-Recover job files left in processing/ after an interruption,
-then claim new files from pending/
-                |
-                v
-Check each claimed job file
-                |
-                +--> unreadable or invalid
-                |          |
-                |          v
-                |    move that file to quarantine/
-                |    and continue with valid jobs
-                |
-                v
-Combine valid jobs and run one processing workflow
-                |
-                +--> success --> move valid jobs to completed/
-                |
-                +--> workflow reports an error
-                           |
-                           v
-                     record the same failed attempt
-                     on every valid job in the batch
-                           |
-                           v
-                     choose each job's destination
-                       attempts remain --> pending/
-                       limit reached   --> failed/
-                           |
-                           v
-                     return a failed processor result
-                           |
-                           v
-                     command attempts one summary email
-                |
-                +--> process terminates abruptly
-                           |
-                           v
-                     jobs may remain in processing/
-                     for recovery on the next run;
-                     no attempt count or email is guaranteed
+The processor reads the changes GitHub reported in the queued requests
+            |
+            v
+The processor pulls usep-data and copies the inscription folders
+into one directory in this order
+            |
+            v
+   bib_only --> metadata_only --> transcribed
+   For matching filenames, the last copy wins
+            |
+            v
+Check each changed XML filename once, even if several paths mention it
+            |
+            v
+Does that filename exist in the new website copy?
+            |
+            +-- Yes --> Put the file on the list of records to update
+            |
+            +-- No ---> Put its ID on the list of records to delete
+
+After checking all the filenames
+            |
+            v
+Build and check all the records on the update list
+            |
+            v
+Send each valid record to Solr in a separate request
+            |
+            v
+Delete the IDs on the deletion list in groups
+            |
+            v
+Report any individual inscription failures for the batch
 ```
 
-**Narrative.** Queue files make processing restartable. Work abandoned in `processing/` after an interruption is tried before new work. Badly formed queue files are isolated rather than blocking good ones. Individual inscription errors are collected while other valid inscriptions are processed; the combined workflow then reports failure. Shared-resource, Git, copying, and service failures can stop work immediately. Each valid job records the failed attempt and is retried until the limit. The command then attempts one summary email. An abrupt termination can leave jobs for recovery without an attempt count or email. Solr updates accepted before a later failure remain, so a retry safely repeats the work.
+## What happens if processing stops or fails?
 
-## Manual orphan cleanup
+**Overview**
+
+The listener saves each request as a file in `pending/`. The processor moves the file to `processing/` when it starts work and to `completed/` when the update succeeds. If a run stops abruptly, the next run picks up the files left in `processing/` first.
+
+When the processor records a failure, it counts one attempt for each valid request in the batch. By default, it returns a request to `pending/` after the first failure and moves it to `failed/` after the second. A retry uses the latest files from `usep-data`. For requests in `failed/`, correct the problem and request a new update.
+
+**What can readers see while they wait for a retry?**
+
+The website keeps the files already copied, and Solr keeps the updates it accepted. If the indexer couldn't build a new record for the inscription, its page can show the transcription while Solr still uses the earlier record. The indexer continues with the other inscriptions.
+
+When processing individual changes, the indexer can still remove a record whose XML file is gone even if a different inscription failed. A [full rebuild](#how-does-a-full-rebuild-work) skips all deletions if any inscription fails. See the [README](README.md#retries-and-email-reports) for retry settings and details about which errors stop a run.
 
 ```text
-Operator opens /list_orphans/
-                |
-                v
-Check whether another data update is already running
-                |
-                +--> yes --> return 409 and clear old candidates
-                |
-                v
-Reserve exclusive access and continue
-                |
-                v
-Pull the latest usep-data repository
-                |
-                v
-Check every source inscription XML file
-                |
-                +--> preparation fails
-                |          |
-                |          v
-                |    return 503 and retain no candidates
-                |
-                v
-Copy resources, merge inscriptions, publish webserved_data,
-and rewrite known resource links
-                |
-                v
-Read inscription IDs from .xml filenames in the local
-webserved_data/inscriptions directory
-                |
-                v
-Read IDs currently held in Solr
-                |
-                v
-IDs found only in Solr become orphan candidates
-                |
-                v
-Show the list and selected data revision;
-remember both for confirmation
-                |
-                v
-Operator confirms deletion?
-                |
-                +--> no --> change nothing
-                |
-                +--> yes
-                           |
-                           v
-                     try each deletion and continue if one fails
-                           |
-                           v
-                     report complete or partial success
+Start process_spool and try to take the processor lock
+            |
+            +--> Busy --> Report "locked" and leave the queue alone
+            |
+            v
+Start with unfinished requests in processing/
+Fill the remaining space in the batch from pending/
+            |
+            v
+Check each request file
+            |
+            +--> Invalid --> Move it to quarantine/ and check the rest
+            |
+            v
+Are there any valid requests?
+            |
+            +-- No --> Finish without pulling data or contacting Solr
+            |
+            +-- Yes
+                 |
+                 v
+Combine the valid requests and process them together
+                 |
+                 +--> Success --> Move the valid requests to completed/
+                 |
+                 +--> Interrupted --> Pick up unfinished work next time
+                 |
+                 +--> Processing error
+                            |
+                            v
+                   Count one failed attempt for each valid request
+                            |
+                            v
+                   Has this request reached its attempt limit?
+                            |
+                            +-- No ---> Return it to pending/
+                            +-- Yes --> Move it to failed/
 ```
 
-**Narrative.** Opening `/list_orphans/` now reserves exclusive access, pulls the latest `usep-data`, validates its XML, and rebuilds the local public copy before comparing IDs. Another active update returns 409; preparation failure returns 503. Both cases clear older confirmation state. A successful response reports the selected data revision and remembers the candidates for confirmation. Confirmation deletes that saved list without another pull or comparison. A full reindex performs equivalent cleanup automatically without manual review.
+## Who gets email after a failure?
 
-## Implementation landmarks
+**Overview**
 
-| Concern | Main files |
+By default, the processor tries a failed request a second time before sending email. If the retry succeeds, no one gets an email. When any request runs out of attempts, the processor checks the whole batch to decide whom to notify.
+
+The [data team](README.md#who-gets-email) receives reports about problems in the inscription files when those emails are enabled. For example, a report about an invalid date includes the inscription ID and a link to the XML when available. Administrators receive a separate alert for technical problems, such as a lost connection to Solr, or errors the indexer can't identify.
+
+If a queue error prevents the processor from recording attempts, it can alert administrators immediately. If the process stops abruptly, it may have no chance to record an attempt or send email.
+
+```text
+The processor records a failed attempt for each valid request
+            |
+            v
+Did at least one request reach its limit?
+            |
+            +-- No ---> No email this time
+            |
+            +-- Yes
+                 |
+                 v
+Check the whole batch for both kinds of problems
+                 |
+                 +--> Recognized inscription problems
+                 |            |
+                 |            v
+                 |    Email the data team if recipients are configured
+                 |    Include affected IDs and source links when available
+                 |
+                 +--> Technical failures or errors the indexer
+                      could not classify
+                              |
+                              v
+                      Send an alert to administrators
+```
+
+## How do I review Solr records with no matching XML?
+
+**Overview**
+
+Open [`/list_orphans/`](README.md#review-records-with-no-matching-xml) to see which Solr records no longer have a matching XML file. USEP calls these records **orphans**. A successful [full rebuild](#how-does-a-full-rebuild-work) removes them automatically, but you can also review and remove them between rebuilds.
+
+The application pulls the latest data, checks the XML and refreshes the website files. It compares the copied filenames with the IDs in Solr, then shows you the unmatched IDs and the version of `usep-data` it checked. Reviewing the list leaves Solr unchanged.
+
+Choose **Yes** to ask Solr to delete every record on the list or **No** to keep them all. The application uses the list you reviewed without checking again, so reopen the page if the data changes while you're reviewing it.
+
+```text
+An administrator opens /list_orphans/
+            |
+            v
+Clear any earlier list saved for this browser session
+            |
+            v
+Try to take the processor lock
+            |
+            +--> Busy --> Return HTTP 409 with no list to confirm
+            |
+            v
+Prepare the list, stopping if any step fails
+  1. Pull the latest usep-data
+  2. Check every source inscription for valid XML syntax
+  3. Copy the resources and inscriptions and update the links
+  4. Compare the copied filenames (without .xml) with Solr IDs
+            |
+            +--> Error --> Return HTTP 503 with no list to confirm
+            |
+            v
+Save the IDs found only in Solr and the data revision
+Release the lock when the list is ready for review
+            |
+            +--> No orphans found --> Finish
+            |
+            v
+Review the listed IDs and choose Yes or No
+            |
+            v
+/orphan_handler/ receives the choice
+            |
+            +-- No ---> Keep all the Solr records
+            |
+            +-- Yes --> Try to delete each saved ID, one at a time
+                              |
+                              v
+                        Continue if a deletion fails
+                        Report whether all deletions succeeded
+```
+
+## Where to find the code
+
+| What you want to check | Files to read |
 | --- | --- |
-| Webhook and full-reindex requests | [`config/urls.py`](config/urls.py), [`usep_indexer_app/views.py`](usep_indexer_app/views.py), [`usep_indexer_app/lib/payloads.py`](usep_indexer_app/lib/payloads.py) |
-| Durable queue, exclusive-access control, combining, retry, and recovery | [`usep_indexer_app/lib/spool.py`](usep_indexer_app/lib/spool.py), [`usep_indexer_app/management/commands/process_spool.py`](usep_indexer_app/management/commands/process_spool.py) |
-| Git pull, copied public data, merging, and resource classification | [`usep_indexer_app/lib/processor.py`](usep_indexer_app/lib/processor.py), [`usep_indexer_app/lib/stylesheet_dependencies.py`](usep_indexer_app/lib/stylesheet_dependencies.py) |
-| Complete search-document construction | [`usep_indexer_app/lib/indexer.py`](usep_indexer_app/lib/indexer.py), [`usep_indexer_app/lib/bibliography.py`](usep_indexer_app/lib/bibliography.py), [`usep_indexer_app/lib/transcription.py`](usep_indexer_app/lib/transcription.py) |
-| Full and single-inscription rebuilds | [`usep_indexer_app/lib/reindex.py`](usep_indexer_app/lib/reindex.py), [`usep_indexer_app/management/commands/refresh_inscription.py`](usep_indexer_app/management/commands/refresh_inscription.py) |
-| Solr operations and manual orphan handling | [`usep_indexer_app/lib/solr_client.py`](usep_indexer_app/lib/solr_client.py), [`usep_indexer_app/lib/orphans.py`](usep_indexer_app/lib/orphans.py) |
+| Which requests the listener accepts and what it saves | [urls.py](config/urls.py), [views.py](usep_indexer_app/views.py), [auth.py](usep_indexer_app/lib/auth.py), [payloads.py](usep_indexer_app/lib/payloads.py) |
+| How the processor selects requests, prevents overlapping updates and retries work | [spool.py](usep_indexer_app/lib/spool.py), [process_spool.py](usep_indexer_app/management/commands/process_spool.py) |
+| How files get copied and which changes trigger a full rebuild | [processor.py](usep_indexer_app/lib/processor.py), [stylesheet_dependencies.py](usep_indexer_app/lib/stylesheet_dependencies.py) |
+| How the indexer builds and checks each Solr record | [indexer.py](usep_indexer_app/lib/indexer.py), [bibliography.py](usep_indexer_app/lib/bibliography.py), [transcription.py](usep_indexer_app/lib/transcription.py) |
+| How to rebuild the index or refresh one inscription | [reindex.py](usep_indexer_app/lib/reindex.py), [refresh_inscription.py](usep_indexer_app/management/commands/refresh_inscription.py) |
+| What the indexer sends to Solr | [solr_client.py](usep_indexer_app/lib/solr_client.py) |
+| How the processor decides whom to email | [process_spool.py](usep_indexer_app/management/commands/process_spool.py), [data_issue_email.py](usep_indexer_app/lib/data_issue_email.py) |
+| How the review page checks for orphans and handles confirmation | [views.py](usep_indexer_app/views.py), [orphans.py](usep_indexer_app/lib/orphans.py), [orphan_list.html](usep_indexer_app/usep_indexer_app_templates/orphan_list.html) |
