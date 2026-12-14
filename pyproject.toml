@@ -8,7 +8,7 @@ dependencies = [
     "Django~=5.2.0",
     "httpx~=0.28.0",
     "lxml~=6.0.0",
-    "python-dotenv~=1.1.0",
+    "python-dotenv~=1.2.0",
 ]
 
 [dependency-groups]
@@ -27,6 +27,7 @@ constraint-dependencies = [
     "anyio>=4.14.2",                 # Addresses Critical CVE-2026-63374. <https://github.com/advisories/GHSA-82r6-8w77-94w6>
     "certifi>=2026.10.18",           # Addresses Critical CVE-2026-144304. <https://github.com/advisories/GHSA-6q48-6c7w-9gw2>
     "django>=5.2.20",                # Addresses Critical CVE-2026-132092 on Django 5.2.x. <https://www.cve.org/CVERecord?id=CVE-2026-132092>
+    "h11>=0.16.0",                   # Addresses Critical CVE-2025-43859. <https://github.com/advisories/GHSA-vqfr-h8mv-ghfj>
     "pymysql>=1.1.1",                # Addresses Critical CVE-2024-36039. <https://github.com/advisories/GHSA-v9hf-5j83-6xpp>
     "sqlparse>=0.6.0",               # Addresses Critical CVE-2026-59894. <https://security.snyk.io/vuln/SNYK-PYTHON-SQLPARSE-18905644>
     "urllib3>=1.23",                 # Addresses Critical CVE-2018-20060. <https://github.com/advisories/GHSA-www2-v7xj-xrc6>
